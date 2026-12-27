@@ -41,7 +41,7 @@ struct lara: App {
             toggleka()
         }
         
-        if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") {
+        if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") && !CommandLine.arguments.contains("-3appbypass") {
             globallogger.capture()
         }
     }
@@ -102,9 +102,10 @@ struct lara: App {
                 _ = CyanideHomeURLHandler.handle(url)
             }
             .onAppear {
-                let isAutorun = CommandLine.arguments.contains("-autorun") || CommandLine.arguments.contains("-primtest") || CommandLine.arguments.contains("-rcprobe") || CommandLine.arguments.contains("-rctest") || CommandLine.arguments.contains("-rcdump2") || CommandLine.arguments.contains("-rcdump3") || CommandLine.arguments.contains("-lifetest") || CommandLine.arguments.contains("-sysinit") || CommandLine.arguments.contains("-sigtermtest") || CommandLine.arguments.contains("-doubleinit")
+                let isRemoteBypass = CommandLine.arguments.contains("-3appbypass")
+                let isAutorun = isRemoteBypass || CommandLine.arguments.contains("-autorun") || CommandLine.arguments.contains("-primtest") || CommandLine.arguments.contains("-rcprobe") || CommandLine.arguments.contains("-rctest") || CommandLine.arguments.contains("-rcdump2") || CommandLine.arguments.contains("-rcdump3") || CommandLine.arguments.contains("-lifetest") || CommandLine.arguments.contains("-sysinit") || CommandLine.arguments.contains("-sigtermtest") || CommandLine.arguments.contains("-doubleinit")
                 gAutorunMode = isAutorun
-                if isAutorun {
+                if isAutorun && !isRemoteBypass {
                     let docsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
                     let autorunLogPath = docsPath + "/lara_autorun.log"
                     if let fp = freopen(autorunLogPath, "w", stdout) {
@@ -182,6 +183,112 @@ struct lara: App {
                                     print("[rcprobe] ds_run failed")
                                     fflush(stdout)
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(1) }
+                                    return
+                                }
+                                if isRemoteBypass {
+                                    let docsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
+                                    let logURL = URL(fileURLWithPath: docsPath + "/lara.log")
+                                    let emit: (String) -> Void = { line in
+                                        print(line)
+                                        fflush(stdout)
+                                        if let data = (line + "\n").data(using: .utf8) {
+                                            if !FileManager.default.fileExists(atPath: logURL.path) {
+                                                FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [
+                                                    FileAttributeKey.protectionKey: FileProtectionType.none
+                                                ])
+                                            }
+                                            if let fh = try? FileHandle(forWritingTo: logURL) {
+                                                _ = try? fh.seekToEnd()
+                                                try? fh.write(contentsOf: data)
+                                                try? fh.synchronize()
+                                                try? fh.close()
+                                            }
+                                        }
+                                    }
+                                    emit("[3appbypass] ds_run success=\(success ? 1 : 0) dsready=\(mgr.dsready)")
+                                    if !success {
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(1) }
+                                        return
+                                    }
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        let sr = sbx_escape(ds_get_our_proc())
+                                        emit("[3appbypass] sbx_escape rc=\(sr)")
+                                        guard sr == 0 else {
+                                            DispatchQueue.main.async {
+                                                mgr.teardownForLifecycle(reason: "3appbypass-sbx-fail", reinitAfter: false, waitSeconds: 8.0)
+                                                exit(2)
+                                            }
+                                            return
+                                        }
+                                        let fm = FileManager.default
+                                        let roots = [
+                                            "/private/var/containers/Bundle/Application",
+                                            "/var/containers/Bundle/Application",
+                                        ]
+                                        let key = "com.apple.installd.validatedByFreeProfile"
+                                        var seen: Set<String> = []
+                                        var processed = 0
+                                        var failed = 0
+                                        for root in roots {
+                                            guard let entries = try? fm.contentsOfDirectory(atPath: root) else { continue }
+                                            for uuid in entries {
+                                                let dir = root + "/" + uuid
+                                                var isDir: ObjCBool = false
+                                                guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else { continue }
+                                                guard let apps = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+                                                for app in apps where app.hasSuffix(".app") {
+                                                    let bundlepath = dir + "/" + app
+                                                    let normalized = bundlepath.hasPrefix("/private/")
+                                                        ? String(bundlepath.dropFirst(8))
+                                                        : bundlepath
+                                                    if seen.contains(normalized) { continue }
+                                                    seen.insert(normalized)
+                                                    let mp = bundlepath + "/embedded.mobileprovision"
+                                                    guard access(mp, F_OK) == 0 else { continue }
+                                                    errno = 0
+                                                    let preSize = getxattr(bundlepath, key, nil, 0, 0, 0)
+                                                    if preSize < 0 && errno == ENOATTR {
+                                                        emit("(sbx) xattr already missing: \(bundlepath)")
+                                                        emit("(sbx) xattr not present (bypassed): \(bundlepath)")
+                                                        processed += 1
+                                                        continue
+                                                    }
+                                                    let owned = bundlepath.withCString { apfs_own($0, 501, 501) == 0 }
+                                                    if owned {
+                                                        emit("(sbx) set ownership on: \(bundlepath)")
+                                                    } else {
+                                                        emit("(sbx) failed to set ownership on: \(bundlepath)")
+                                                    }
+                                                    errno = 0
+                                                    let rc = removexattr(bundlepath, key, 0)
+                                                    if rc == 0 {
+                                                        emit("(sbx) removed xattr on: \(bundlepath)")
+                                                    } else if errno == ENOATTR {
+                                                        emit("(sbx) xattr already missing: \(bundlepath)")
+                                                    } else {
+                                                        let code = errno
+                                                        let err = String(cString: strerror(code))
+                                                        emit("(sbx) removexattr failed \(bundlepath) | errno=\(code) | \(err)")
+                                                    }
+                                                    errno = 0
+                                                    let verifySize = getxattr(bundlepath, key, nil, 0, 0, 0)
+                                                    if verifySize < 0 && errno == ENOATTR {
+                                                        emit("(sbx) verified removal: \(bundlepath)")
+                                                        emit("(sbx) xattr not present (bypassed): \(bundlepath)")
+                                                        processed += 1
+                                                    } else {
+                                                        emit("(sbx) xattr still exists on: \(bundlepath)")
+                                                        failed += 1
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        emit("[3appbypass] done processed=\(processed) failed=\(failed)")
+                                        DispatchQueue.main.async {
+                                            mgr.teardownForLifecycle(reason: "3appbypass-done", reinitAfter: false, waitSeconds: 8.0)
+                                            exit(failed == 0 ? 0 : 3)
+                                        }
+                                    }
                                     return
                                 }
                                 if CommandLine.arguments.contains("-lifetest") {
@@ -455,13 +562,13 @@ struct lara: App {
         case .background:
             print("[lifecycle] scene background")
             fflush(stdout)
-            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") { globallogger.stopcapture() }
+            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") && !CommandLine.arguments.contains("-3appbypass") { globallogger.stopcapture() }
             handlebg("background")
 
         case .active:
             print("[lifecycle] scene active")
             fflush(stdout)
-            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") { globallogger.capture() }
+            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") && !CommandLine.arguments.contains("-3appbypass") { globallogger.capture() }
             iconthememgr.startPendingFixupIfPossible()
             mgr.handleSceneBecameActive()
 
